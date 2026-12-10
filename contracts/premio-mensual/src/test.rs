@@ -2,7 +2,7 @@
 
 use super::{dia_10_del_mes_siguiente, Error, PremioMensual, PremioMensualClient};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events, Ledger},
     token::{StellarAssetClient, TokenClient},
     Address, Env,
 };
@@ -17,6 +17,7 @@ struct Escenario<'a> {
     env: Env,
     premio: PremioMensualClient<'a>,
     token: TokenClient<'a>,
+    usdc: StellarAssetClient<'a>,
 }
 
 fn preparar() -> Escenario<'static> {
@@ -36,7 +37,73 @@ fn preparar() -> Escenario<'static> {
     StellarAssetClient::new(&env, &token_id).mint(&contrato_id, &(PREMIO * 3));
 
     let token = TokenClient::new(&env, &token_id);
-    Escenario { env, premio, token }
+    let usdc = StellarAssetClient::new(&env, &token_id);
+    Escenario { env, premio, token, usdc }
+}
+
+/// Crea un patrocinador con 100 USDC y le hace autorizar `autorizado` al contrato.
+fn patrocinador_con_approve(e: &Escenario, autorizado: i128) -> Address {
+    let patrocinador = Address::generate(&e.env);
+    e.usdc.mint(&patrocinador, &(PREMIO * 2));
+    if autorizado > 0 {
+        let vence = e.env.ledger().sequence() + 1_000;
+        e.token.approve(&patrocinador, &e.premio.address, &autorizado, &vence);
+    }
+    patrocinador
+}
+
+#[test]
+fn fondea_la_bolsa_con_approve_y_transfer_from() {
+    let e = preparar();
+    let patrocinador = patrocinador_con_approve(&e, PREMIO);
+    let saldo_antes = e.premio.saldo();
+
+    e.premio.fondear(&patrocinador, &PREMIO);
+
+    assert_eq!(e.premio.saldo(), saldo_antes + PREMIO);
+    assert_eq!(e.token.balance(&patrocinador), PREMIO);
+    // El approve se consumió completo: no puede cobrar otra vez.
+    assert_eq!(e.token.allowance(&patrocinador, &e.premio.address), 0);
+}
+
+#[test]
+fn no_se_puede_fondear_sin_approve() {
+    let e = preparar();
+    let patrocinador = patrocinador_con_approve(&e, 0);
+    let saldo_antes = e.premio.saldo();
+
+    assert!(e.premio.try_fondear(&patrocinador, &PREMIO).is_err());
+    assert_eq!(e.premio.saldo(), saldo_antes);
+    assert_eq!(e.token.balance(&patrocinador), PREMIO * 2);
+}
+
+#[test]
+fn un_extrano_no_puede_fondear_en_nombre_de_otro() {
+    let e = preparar();
+    let patrocinador = patrocinador_con_approve(&e, PREMIO);
+    let saldo_antes = e.premio.saldo();
+
+    // A partir de acá nadie firma: el patrocinador no autorizó esta llamada.
+    e.env.set_auths(&[]);
+    assert!(e.premio.try_fondear(&patrocinador, &PREMIO).is_err());
+
+    assert_eq!(e.premio.saldo(), saldo_antes);
+    assert_eq!(e.token.balance(&patrocinador), PREMIO * 2);
+}
+
+#[test]
+fn un_extrano_no_puede_aprobar_el_pago() {
+    let e = preparar();
+    let ana = Address::generate(&e.env);
+    e.premio.cargar_puntos(&PERIODO, &ana, &500);
+
+    // Sin la firma de la administradora no se puede liberar el premio.
+    e.env.set_auths(&[]);
+    assert!(e.premio.try_aprobar(&PERIODO).is_err());
+
+    e.env.ledger().set_timestamp(DIA_10_NOV_2026);
+    assert_eq!(e.premio.try_pagar(&PERIODO), Err(Ok(Error::NoAprobado)));
+    assert_eq!(e.token.balance(&ana), 0);
 }
 
 #[test]
@@ -69,6 +136,23 @@ fn gana_el_de_mas_puntos_y_cobra_el_premio() {
     let estado = e.premio.consultar(&PERIODO).unwrap();
     assert!(estado.pagado);
     assert_eq!(estado.puntos_ganador, 1_240);
+}
+
+#[test]
+fn emite_eventos_al_cargar_aprobar_y_pagar() {
+    let e = preparar();
+    let ana = Address::generate(&e.env);
+
+    e.premio.cargar_puntos(&PERIODO, &ana, &500);
+    assert_eq!(e.env.events().all().events().len(), 1);
+
+    e.premio.aprobar(&PERIODO);
+    assert_eq!(e.env.events().all().events().len(), 1);
+
+    e.env.ledger().set_timestamp(DIA_10_NOV_2026);
+    e.premio.pagar(&PERIODO);
+    // El pago emite el evento de transferencia del token y el PremioPagado del contrato.
+    assert_eq!(e.env.events().all().events().len(), 2);
 }
 
 #[test]

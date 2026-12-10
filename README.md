@@ -58,6 +58,8 @@ Entre otros consejos de las clases del bootcamp, estos guiaron el diseño:
 | Función | Quién la usa | Qué hace |
 |---|---|---|
 | `iniciar(admin, token, monto)` | Una vez, al desplegar | Define la administradora, el token (USDC) y el monto del premio. |
+| `fondear(patrocinador, monto)` | Cualquier patrocinador | Trae al contrato los USDC que el patrocinador autorizó antes con `approve` (usa `transfer_from`). |
+| `saldo()` | Cualquiera | Muestra cuántos USDC guarda el contrato. |
 | `cargar_puntos(periodo, embajador, puntos)` | Solo la administradora | Registra los puntos del mes (`periodo` = AAAAMM, ej. `202610`). El contrato recuerda al de más puntos. |
 | `aprobar(periodo)` | Solo la administradora | Aprueba el premio. Después ya no se pueden cargar puntos de ese mes. |
 | `pagar(periodo)` | Cualquiera | Transfiere el premio al ganador si está aprobado, ya es día 10 o más del mes siguiente y no se pagó antes. |
@@ -66,7 +68,7 @@ Entre otros consejos de las clases del bootcamp, estos guiaron el diseño:
 Reglas:
 - Gana quien tenga más puntos. **En empate gana el primero que llegó a ese puntaje.**
 - Cada embajador se carga una sola vez por mes.
-- El dinero sale del saldo del contrato: la comunidad lo fondea enviándole USDC.
+- El dinero sale del saldo del contrato: los patrocinadores lo fondean con `approve` + `fondear`.
 - El día de pago se calcula dentro del contrato: para octubre 2026 (`202610`) es el 10/11/2026 00:00 UTC.
 
 Flujo de un mes:
@@ -104,6 +106,13 @@ stellar contract deploy \
 stellar contract invoke --id premio_mensual --source admin --network testnet -- \
   iniciar --admin admin --token <TOKEN_ID> --monto 500000000
 
+# Fondear: primero el patrocinador autoriza al contrato en el token, después llama a fondear
+stellar contract invoke --id <TOKEN_ID> --source admin --network testnet -- \
+  approve --from admin --spender premio_mensual --amount 200000000 --live_until_ledger <LEDGER>
+
+stellar contract invoke --id premio_mensual --source admin --network testnet -- \
+  fondear --patrocinador admin --monto 200000000
+
 stellar contract invoke --id premio_mensual --source admin --network testnet -- \
   cargar_puntos --periodo 202610 --embajador <DIRECCION> --puntos 1240
 
@@ -116,20 +125,49 @@ stellar contract invoke --id premio_mensual --source admin --network testnet -- 
 
 ## Pruebas
 
-`cargo test` corre 8 pruebas en `contracts/premio-mensual/src/test.rs`:
+`cargo test` corre 13 pruebas en `contracts/premio-mensual/src/test.rs`:
 
 ```
 test test::calcula_el_dia_10_del_mes_siguiente ... ok
-test test::gana_el_de_mas_puntos_y_cobra_el_premio ... ok
-test test::no_paga_sin_aprobacion_de_la_administradora ... ok
-test test::no_paga_antes_del_dia_10 ... ok
-test test::no_paga_dos_veces_el_mismo_mes ... ok
 test test::en_empate_gana_el_primero_en_llegar ... ok
+test test::emite_eventos_al_cargar_aprobar_y_pagar ... ok
+test test::fondea_la_bolsa_con_approve_y_transfer_from ... ok
+test test::gana_el_de_mas_puntos_y_cobra_el_premio ... ok
+test test::no_paga_antes_del_dia_10 ... ok
+test test::no_paga_sin_aprobacion_de_la_administradora ... ok
+test test::no_paga_dos_veces_el_mismo_mes ... ok
 test test::no_se_puede_cargar_dos_veces_ni_despues_de_aprobar ... ok
 test test::solo_la_administradora_puede_cargar_puntos ... ok
+test test::un_extrano_no_puede_aprobar_el_pago ... ok
+test test::no_se_puede_fondear_sin_approve ... ok
+test test::un_extrano_no_puede_fondear_en_nombre_de_otro ... ok
 
-test result: ok. 8 passed; 0 failed
+test result: ok. 13 passed; 0 failed
 ```
+
+## Flujo del dinero: entrada y salida de tokens
+
+**El problema.** Las comunidades reparten premios a mano: alguien junta el dinero de los patrocinadores en una cuenta personal y lo transfiere a quien decide. Nadie ve de dónde sale el dinero, cuánto queda ni quién lo recibió.
+
+**Para quién es.** Comunidades de embajadores (como Stellar Comunidad Hispana) y los patrocinadores que financian sus premios.
+
+**Cómo se mueve el dinero (dos mecánicas):**
+
+1. **Cobrar con `approve` + `transfer_from`.** El patrocinador autoriza al contrato en el token USDC (`approve`) por un monto exacto. Después llama a `fondear`, y el contrato trae esos USDC a su saldo con `transfer_from`. Nunca puede tomar más de lo aprobado.
+2. **Guardar fondos y pagar según reglas.** Los USDC quedan en el contrato y sólo salen con `pagar`: al embajador con más puntos, con aprobación de la administradora, desde el día 10 del mes siguiente y una sola vez por mes. Ni la administradora puede enviarlos a otro lado.
+
+**Por qué así.** El patrocinador decide el monto exacto, el dinero nunca pasa por una wallet personal y cada movimiento es público en Stellar.
+
+**Demo en vivo en Testnet:**
+- Contrato: [`CCRV…UIM4A`](https://stellar.expert/explorer/testnet/contract/CCRVNLZJLVPRIVYRWYK7APUCT76LBCHDW7F3AWYODIT4UQ3WQLJUIM4A), con el USDC oficial de Testnet (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`)
+- `approve` del patrocinador: [tx `4911b4…77d7`](https://stellar.expert/explorer/testnet/tx/4911b462ba9381501299f19d0521c566d8a588a43d1b1d073dbceb12db1177d7)
+- `fondear` de 20 USDC: [tx `c9f09c…6a82`](https://stellar.expert/explorer/testnet/tx/c9f09ce09a61df6f263c857ecf6d7fcb037441a8fb01b832e4a42b44fbcb6a82)
+- Página de transparencia en UpTeam: [`/publico/transparencia`](https://v0-upteams.vercel.app/publico/transparencia), con el saldo en vivo y cada fondeo y pago.
+
+**Tests que prueban que nadie sin permiso mueve fondos** (deben fallar, y fallan):
+- `un_extrano_no_puede_fondear_en_nombre_de_otro`: alguien intenta sacar USDC del patrocinador sin su firma.
+- `no_se_puede_fondear_sin_approve`: el patrocinador firma pero nunca hizo `approve`.
+- `un_extrano_no_puede_aprobar_el_pago`: alguien que no es la administradora intenta liberar el premio.
 
 ## Estructura
 
